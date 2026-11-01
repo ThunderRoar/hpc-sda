@@ -1,0 +1,23 @@
+#!/bin/bash
+# Collects 7 facts about the node and displays them.
+# usage: node-report            one health line for this Pi
+# 	 node-report --header   only the column titles
+# Facts include pi model, cpu temperature, cpu clock speed, cpu throttled, cpu load, memory available, cpu speed policy
+
+FMT='%-8s %-14s %6s %5s  %-9s %5s %8s  %s\n'
+if [ "${1:-}" = --header ]; then
+  printf "$FMT" HOST MODEL TEMP MHZ THROTTLED LOAD FREE_MB GOVERNOR
+  exit 0
+fi
+
+model=$(tr -d '\0' </proc/device-tree/model | sed 's/Raspberry Pi/RPi/; s/ Model B//')
+temp=$(vcgencmd measure_temp | cut -d= -f2)
+mhz=$(vcgencmd measure_clock arm | awk -F= '{printf "%.0f", $2/1e6}')
+thr=$(vcgencmd get_throttled | cut -d= -f2)
+load=$(cut -d' ' -f1 /proc/loadavg)
+mem=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+gov=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)
+
+printf "$FMT" "$(hostname)" "$model" "$temp" "$mhz" "$thr" "$load" "$mem" "$gov"
+
+

@@ -1,0 +1,6 @@
+#!/bin/bash
+
+pdsh -w node[1-7] 'sudo systemctl reboot' 2>/dev/null || true
+echo "compute nodes rebooting... check in a minute with cmd: cluster-status"
+
+

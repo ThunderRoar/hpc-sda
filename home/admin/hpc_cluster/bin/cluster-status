@@ -1,0 +1,5 @@
+#!/bin/bash
+
+"$HOME/hpc_cluster/bin/node-report" --header
+pdsh -N -w marcelo,node[1-7] "$HOME/hpc_cluster/bin/node-report" | sort -V
+
