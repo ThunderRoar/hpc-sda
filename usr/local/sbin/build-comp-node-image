@@ -1,0 +1,129 @@
+#!/bin/bash
+
+set -euo pipefail
+NODE_IMG=/srv/nfs/compute
+HEAD=10.0.0.1
+[ "$(id -u)" -eq 0 ] || { echo "run with sudo"; exit 1; }
+
+
+
+echo "[1/6] Clone the head's OS"
+
+mkdir -p "$NODE_IMG"
+rsync -aHAXx --numeric-ids --delete \
+	--exclude=/srv/nfs \
+	--exclude='/home/*' \
+	--exclude='/tmp/*' \
+	--exclude='/var/tmp/*' \
+	--exclude='/var/log/journal/*' \
+	--exclude='/var/cache/apt/archives/*.deb' \
+	--exclude='/var/lib/misc/dnsmasq.leases' \
+	--exclude='/etc/NetworkManager/system-connections/*' \
+	--exclude=/swapfile \
+	--exclude=/var/swap \
+	--exclude='/var/lib/tailscale/*' \
+	/ "$NODE_IMG"
+
+
+
+echo "[2/6] Copy the boot files"
+
+mkdir -p "$NODE_IMG/boot/firmware"
+rsync -rt --delete --modify-window=1 /boot/firmware/ "$NODE_IMG/boot/firmware"
+
+
+
+echo "[3/6] Reduce the original OS image to a node's image"
+rm -f "$NODE_IMG/etc/hostname" "$NODE_IMG/etc/resolv.conf" "$NODE_IMG/etc/chrony/conf.d/cluster.conf" 
+: > "$NODE_IMG/etc/machine-id"
+printf 'nameserver %s\nsearch cluster\n' "$HEAD" > "$NODE_IMG/etc/resolv.conf"
+echo "server $HEAD iburst prefer" > "$NODE_IMG/etc/chrony/sources.d/head.sources"
+for i in dnsmasq nfs-server nftables NetworkManager NetworkManager-wait-online wpa_supplicant ModemManager dphys-swapfile tailscaled; do
+	systemctl --root="$NODE_IMG" disable "$i" >/dev/null 2>&1 || true
+	systemctl --root="$NODE_IMG" mask "$i" >/dev/null 2>&1 || true
+done
+[ -d "$NODE_IMG/etc/cloud" ] && touch "$NODE_IMG/etc/cloud/cloud-init.disabled"
+
+
+
+echo "[4/6] Node config"
+cat > "$NODE_IMG/etc/fstab" <<EOF
+proc        /proc proc  defaults                       0 0
+tmpfs       /tmp  tmpfs defaults,size=256m,mode=1777   0 0
+$HEAD:/home /home nfs   rw,hard,noatime,vers=3,_netdev 0 0
+EOF
+echo "console=tty1 root=/dev/nfs boot=nfs nfsroot=$HEAD:$NODE_IMG,vers=3,tcp ip=dhcp ro rootwait rootol" > "$NODE_IMG/boot/firmware/cmdline.txt"
+
+# compute node additional config for resource optimization
+cat >> "$NODE_IMG/boot/firmware/config.txt" <<'EOF'
+[pi4]
+dtoverlay=disable-wifi
+dtoverlay=disable-bt
+[all]
+auto_initramfs=1
+EOF
+mkdir -p "$NODE_IMG/etc/systemd/journald.conf.d"
+printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=32M\n' > "$NODE_IMG/etc/systemd/journald.conf.d/volatile.conf"
+cat > "$NODE_IMG/etc/systemd/system/no-swap.service" <<'EOF'
+[Unit]
+Description=Keep compute nodes swap-free (HPL must never page)
+After=swap.target dev-zram0.swap
+[Service]
+Type=oneshot
+ExecStart=/sbin/swapoff -a
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl --root="$NODE_IMG" enable no-swap.service
+# Raspberry pi OS setup zram swap by rpi-swap so turn it off on all nodes
+mkdir -p "$NODE_IMG/etc/rpi/swap.conf.d"
+printf '[Main]\nMechanism=none\n' > "$NODE_IMG/etc/rpi/swap.conf.d/90-compute-no-swap.conf"
+
+
+
+echo "[5/6] Setup the start up filesystem"
+sed -i 's/^MODULES=.*/MODULES=netboot/' "$NODE_IMG/etc/initramfs-tools/initramfs.conf"
+grep -qx overlay "$NODE_IMG/etc/initramfs-tools/modules" || echo overlay >> "$NODE_IMG/etc/initramfs-tools/modules"
+mkdir -p "$NODE_IMG/etc/initramfs-tools/scripts/init-bottom"
+cat > "$NODE_IMG/etc/initramfs-tools/scripts/init-bottom/rootol" <<'EOF'
+#!/bin/sh
+# Desc rootol: turn the RO NFS root into a private, RAM backed writable root
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+. /scripts/functions
+grep -qw rootol /proc/cmdline || exit 0
+R="${rootmnt:-/root}"
+log_begin_msg "rootol: stacking RAM overlay on NFS root"
+modprobe overlay 2>/dev/null || true
+mkdir -p /lower /upper
+mount -n -o move "$R" /lower || panic "rootol: move failed"
+mount -n -t tmpfs -o size=256m,mode=0755 rootol-rw /upper || panic "rootol: tmpfs failed"
+mkdir -p /upper/data /upper/work
+mount -n -t overlay -o lowerdir=/lower,upperdir=/upper/data,workdir=/upper/work,index=off rootol "$R" || panic "rootol: overlay failed"
+# hostname from DHCP reply from ipconfig in initramfs
+for f in /run/net-*.conf; do [ -r "$f" ] && . "$f"; done
+[ -n "${HOSTNAME:-}" ] && echo "$HOSTNAME" > "$R/etc/hostname"
+log_end_msg
+exit 0
+EOF
+chmod 0755 "$NODE_IMG/etc/initramfs-tools/scripts/init-bottom/rootol"
+for d in proc sys dev; do mount --bind "/$d" "$NODE_IMG/$d"; done
+trap 'for d in dev sys proc; do umount "$NODE_IMG/$d" 2>/dev/null || true; done' EXIT
+chroot "$NODE_IMG" update-initramfs -u -k all
+for f in "$NODE_IMG"/boot/initrd.img-*; do
+  case "$f" in
+    *-rpi-v8)   cp "$f" "$NODE_IMG/boot/firmware/initramfs8" ;;
+  esac
+done
+
+
+
+echo "[6/6] Sanity checks"
+for f in "$NODE_IMG"/boot/firmware/initramfs8; do
+  [ -f "$f" ] && lsinitramfs "$f" | grep -E 'init-bottom/rootol|overlay\.ko' || true
+done
+du -xsh "$NODE_IMG"
+exportfs -ra
+echo "Image ready: power on the compute nodes."
+
