@@ -1,0 +1,10 @@
+127.0.0.1   localhost
+::1         localhost ip6-localhost ip6-loopback
+10.0.0.1    marcelo
+10.0.0.11   node1
+10.0.0.12   node2
+10.0.0.13   node3
+10.0.0.14   node4
+10.0.0.15   node5
+10.0.0.16   node6
+10.0.0.17   node7
