@@ -57,3 +57,9 @@ dtoverlay=disable-wifi
 dtoverlay=disable-bt
 [all]
 auto_initramfs=1
+
+# raise node4 (rev1.1) freq to 1.8ghz to match others
+[0x0417f2dc]
+over_voltage=2
+arm_freq=1800
+[all]

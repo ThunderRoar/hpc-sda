@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# records clock, temp, throttle bool
+# telemetry <output folder> [polling interval (s)]
+# output to: <output folder>/<currentnode>.csv
+
+output_folder=$1
+interval=${2:-2}
+output_file="$output_folder/$(hostname).csv"
+
+echo "epoch,arm_hz,temp_c,throttled,pmic_w" > "$output_file"
+
+while true; do
+    clock_hz=$(vcgencmd measure_clock arm | cut -d= -f2)        # "frequency(48)=1800123456`" -> 1800123456
+    temperature=$(vcgencmd measure_temp | grep -oE '[0-9.]+')   # "temp=52.2'C"-> 52.2
+    throttle_flags=$(vcgencmd get_throttled | cut -d= -f2)      # "throttled=0x0"-> 0x0
+    power_watts="" #pi 4 doesnt measure its own power
+
+    echo "$(date +%s),$clock_hz,$temperature,$throttle_flags,$power_watts" >> "$output_file"
+    sleep "$interval"
+done

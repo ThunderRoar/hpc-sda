@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+#
+# wait until every Pi is cooler than a given temperature
+# ideally use this for comparison tests (e.g. find the best NB value) for 
+# fairness instead of starting with throttling
+
+max_temp=${1:-50}
+pis=${2:-marcelo,node[1-7]}
+
+while true; do # poll every 10s
+    # eg format node2: temp=52.2'C
+    too_hot=$(pdsh -w "$pis" "vcgencmd measure_temp" 2>/dev/null |
+              awk -F"[=']" -v limit="$max_temp" '$2 + 0 >= limit')
+
+    if [ -z "$too_hot" ]; then
+        break
+    fi
+    sleep 10
+done

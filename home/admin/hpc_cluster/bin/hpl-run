@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+#
+# runs a complete hpl run
+# just hpl + telemetry etc
+#
+# hpl-run <nodes> "<N values or auto>" "<NB values>" "<grids>" [tag]
+# e.g.
+#   hpl-run 1 10000 "96 128" "1x4 2x2" nb-sweep
+#   hpl-run 8 auto 128 "2x16" final
+#   ONE=node4 hpl-run 1 10000 128 "2x2" node4-cooltag123
+
+
+set -euo pipefail     # stop at the first error
+
+nodes=$1
+problem_sizes=$2
+block_sizes=$3
+grids=$4
+tag=${5:-run}
+
+ranks=$((nodes * 4))  # we get one rank per core and 4 cores per pi
+hpc=$HOME/hpc_cluster
+
+case $nodes in
+    1) pis="${ONE:-node1}" ;;
+    2) pis="node1 node2" ;;
+    4) pis="node1 node2 node3 node5" ;;    # node4 rev1.1 so exclude it
+    8) pis="marcelo node1 node2 node3 node4 node5 node6 node7" ;;
+    *) echo "nodes must be 1, 2, 4 or 8"; exit 1 ;;
+esac
+pi_list=${pis// /,}   # csl for pdsh, e.g. node1,node2
+
+
+for grid in $grids; do
+    rows=${grid%x*}
+    cols=${grid#*x}
+    if [ $((rows * cols)) -ne "$ranks" ]; then
+        echo "grid $grid: P*Q must be $ranks"
+        exit 1
+    fi
+done
+
+
+run_folder=$hpc/runs/$(date +%Y%m%d-%H%M%S)_${nodes}n_${tag}
+mkdir -p "$run_folder/telemetry"
+cd "$run_folder"
+
+# hostfile used by mpirun
+for pi in $pis; do
+    echo "$pi slots=4"
+done > hostfile
+
+pdsh -w "$pi_list" 'sudo swapoff -a; echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor > /dev/null'
+
+
+# on auto N, compute biggest matrix that fits in 80% of memory on smallest
+# memory node
+# need NxN matrix 8 bytes for each cell, so 
+# N = square root of (0.8 x nodes x free memory per pi / 8)
+if [ "$problem_sizes" = auto ]; then
+    first_nb=${block_sizes%% *}
+    smallest_free_kb=$(pdsh -w "$pi_list" "awk '/MemAvailable/ {print \$2}' /proc/meminfo" | awk '{print $2}' | sort -n | head -1)
+    problem_sizes=$(awk -v free_kb="$smallest_free_kb" -v nodes="$nodes" -v nb="$first_nb" 'BEGIN {
+        n = sqrt(0.80 * nodes * free_kb * 1024 / 8)
+        print int(n / nb) * nb
+    }')
+fi
+
+
+"$hpc/bin/hpl-dat" "$problem_sizes" "$block_sizes" "$grids" > HPL.dat
+
+{
+    date -Is
+    echo "nodes=$nodes Ns=$problem_sizes NBs=$block_sizes grids=$grids"
+    uname -r
+    mpirun --version | head -1
+    vcgencmd get_config arm_freq
+    pdsh -w "$pi_list" "$hpc/bin/node-report" | sort -V
+} > provenance.txt
+
+
+pdsh -w "$pi_list" "setsid -f $hpc/bin/telemetry $run_folder/telemetry 2 > /dev/null 2>&1 < /dev/null"
+
+mpirun --hostfile hostfile -np "$ranks" --map-by ppr:4:node --bind-to core \
+       "$hpc/hpl-2.3/bin/rpi/xhpl" 2>&1 | tee HPL.out
+
+pdsh -w "$pi_list" 'pkill -f "bin/[t]elemetry"' || true
+
+
+"$hpc/bin/hpl-summary" "$run_folder"

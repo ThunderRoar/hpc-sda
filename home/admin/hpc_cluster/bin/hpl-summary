@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+#
+# parses the result from an hpl run and writes to results.csv
+#
+# hpl-run calls this automatically at the end of every run
+
+set -euo pipefail     # stop at the first error rather than write wrong numbers
+
+run_folder=$1
+results_file=$HOME/hpc_cluster/results.csv
+
+# hardware facts used for Rpeak
+flops_per_cycle=${FPC:-4}
+cores_per_node=4
+
+nodes=$(wc -l < "$run_folder/hostfile")
+
+nominal_ghz=$(awk -F= '/^arm_freq=/ { print $2 / 1000; exit }' "$run_folder/provenance.txt")
+
+
+# ---- What really happened, from every Pi's telemetry file ----
+# get avg clock, temp, throttle status (last hex digit represents throttling at 
+# the current time), etc
+read -r measured_ghz max_temp throttled_samples < <(
+    tail -q -n +2 "$run_folder"/telemetry/*.csv | awk -F, '
+        $2 > 0                              { clock_sum += $2; samples++ }
+        $3 > hottest                        { hottest = $3 }
+        substr($4, length($4), 1) != "0"    { throttled++ }
+        END { printf "%.3f %.1f %d\n", clock_sum / samples / 1e9, hottest, throttled }'
+)
+
+
+passed_tests=$(grep -c PASSED "$run_folder/HPL.out" || true)
+
+
+if [ ! -f "$results_file" ]; then
+    echo "run,nodes,N,NB,P,Q,time_s,rmax_gflops,f_nominal_ghz,f_measured_ghz,rpeak_nominal,rpeak_measured,eff_nominal_pct,eff_measured_pct,max_temp_c,throttle_samples,tests_passed" > "$results_file"
+fi
+
+
+# example hpl stdout line
+#     WR11C2R4   35712   128   2   16   365.12   8.3676e+01
+#                N=$2   NB=$3 P=$4 Q=$5 time=$6 GFLOPS=$7
+awk -v run="$(basename "$run_folder")" -v nodes="$nodes" -v cores="$cores_per_node" \
+    -v fpc="$flops_per_cycle" -v f_nom="$nominal_ghz" -v f_meas="$measured_ghz" \
+    -v max_temp="$max_temp" -v throttled="$throttled_samples" -v passed="$passed_tests" '
+    /^WR/ {
+        rmax = $7
+        rpeak_nominal  = nodes * cores * f_nom  * fpc      # theoretical max
+        rpeak_measured = nodes * cores * f_meas * fpc
+        printf "%s,%d,%d,%d,%d,%d,%.1f,%.3f,%.2f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d\n",
+               run, nodes, $2, $3, $4, $5, $6, rmax,
+               f_nom, f_meas, rpeak_nominal, rpeak_measured,
+               100 * rmax / rpeak_nominal, 100 * rmax / rpeak_measured,
+               max_temp, throttled, passed
+    }' "$run_folder/HPL.out" | tee -a "$results_file"
