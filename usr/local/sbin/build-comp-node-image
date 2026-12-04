@@ -3,9 +3,8 @@
 set -euo pipefail
 NODE_IMG=/srv/nfs/compute
 HEAD=10.0.0.1
+# https://askubuntu.com/questions/15853/how-can-a-script-check-if-its-being-run-as-root
 [ "$(id -u)" -eq 0 ] || { echo "run with sudo"; exit 1; }
-
-
 
 echo "[1/6] Clone the head's OS"
 
@@ -13,6 +12,7 @@ mkdir -p "$NODE_IMG"
 rsync -aHAXx --numeric-ids --delete \
 	--exclude=/srv/nfs \
 	--exclude='/home/*' \
+	--exclude='/opt/lmod/*' \
 	--exclude='/tmp/*' \
 	--exclude='/var/tmp/*' \
 	--exclude='/var/log/journal/*' \
@@ -24,35 +24,31 @@ rsync -aHAXx --numeric-ids --delete \
 	--exclude='/var/lib/tailscale/*' \
 	/ "$NODE_IMG"
 
-
-
 echo "[2/6] Copy the boot files"
 
 mkdir -p "$NODE_IMG/boot/firmware"
 rsync -rt --delete --modify-window=1 /boot/firmware/ "$NODE_IMG/boot/firmware"
-
-
 
 echo "[3/6] Reduce the original OS image to a node's image"
 rm -f "$NODE_IMG/etc/hostname" "$NODE_IMG/etc/resolv.conf" "$NODE_IMG/etc/chrony/conf.d/cluster.conf" 
 : > "$NODE_IMG/etc/machine-id"
 printf 'nameserver %s\nsearch cluster\n' "$HEAD" > "$NODE_IMG/etc/resolv.conf"
 echo "server $HEAD iburst prefer" > "$NODE_IMG/etc/chrony/sources.d/head.sources"
-for i in dnsmasq nfs-server nftables NetworkManager NetworkManager-wait-online wpa_supplicant ModemManager dphys-swapfile tailscaled; do
+for i in dnsmasq nfs-server nftables NetworkManager NetworkManager-wait-online wpa_supplicant ModemManager dphys-swapfile tailscaled slurmctld; do
 	systemctl --root="$NODE_IMG" disable "$i" >/dev/null 2>&1 || true
 	systemctl --root="$NODE_IMG" mask "$i" >/dev/null 2>&1 || true
 done
 [ -d "$NODE_IMG/etc/cloud" ] && touch "$NODE_IMG/etc/cloud/cloud-init.disabled"
 
-
-
 echo "[4/6] Node config"
 cat > "$NODE_IMG/etc/fstab" <<EOF
-proc        /proc proc  defaults                       0 0
+proc        /proc proc  default,hidepid=2,gid=4		0 0
 tmpfs       /tmp  tmpfs defaults,size=256m,mode=1777   0 0
 $HEAD:/home /home nfs   rw,hard,noatime,vers=3,_netdev 0 0
+$HEAD:/opt/lmod /opt/lmod nfs	ro,hard,noatime,vers=3,_netdev 0 0
 EOF
-echo "console=tty1 root=/dev/nfs boot=nfs nfsroot=$HEAD:$NODE_IMG,vers=3,tcp ip=dhcp ro rootwait rootol" > "$NODE_IMG/boot/firmware/cmdline.txt"
+mkdir -p "$NODE_IMG/opt/lmod"
+echo "console=tty1 root=/dev/nfs boot=nfs nfsroot=$HEAD:$NODE_IMG,vers=3,tcp ip=dhcp ro rootwait rootol cgroup_enable=memory" > "$NODE_IMG/boot/firmware/cmdline.txt"
 
 # compute node additional config for resource optimization
 cat >> "$NODE_IMG/boot/firmware/config.txt" <<'EOF'
@@ -79,8 +75,56 @@ systemctl --root="$NODE_IMG" enable no-swap.service
 mkdir -p "$NODE_IMG/etc/rpi/swap.conf.d"
 printf '[Main]\nMechanism=none\n' > "$NODE_IMG/etc/rpi/swap.conf.d/90-compute-no-swap.conf"
 
+# SLURM
+printf 'SLURMD_OPTIONS="--conf-server %s"\n' "$HEAD" > "$NODE_IMG/etc/default/slurmd"
+mkdir -p "$NODE_IMG/etc/systemd/system/slurmd.service.d"
+cat > "$NODE_IMG/etc/systemd/system/slurmd.service.d/cluster.conf" << 'EOF'
+[Unit]
+Wants=time-sync.target
+After=time-sync.target munge.service remote-fs.target
+EOF
 
+for i in munge slurmd chrony-wait; do
+	systemctl --root="$NODE_IMG" enable "$i" > /dev/null 2>&1 || true
+done
 
+cat >> "$NODE_IMG/etc/pam.d/sshd" <<'EOF'
+account sufficient pam_succeed_if.so quiet user ingroup adm
+account required pam_slurm_adopt.so
+EOF
+
+echo "[4.5/6] Install compute node dependencies"
+
+# Temporarily bind required filesystems for chroot
+for d in proc sys dev; do
+    mount --bind "/$d" "$NODE_IMG/$d"
+done
+
+# Make DNS resolution available
+cp /etc/resolv.conf "$NODE_IMG/etc/resolv.conf"
+
+# Install dependencies inside the node image
+chroot "$NODE_IMG" /bin/bash -c '
+    apt-get update &&
+    DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        git \
+        build-essential \
+        gfortran \
+        automake \
+        clang
+'
+
+# Clean package cache
+chroot "$NODE_IMG" apt-get clean
+rm -rf "$NODE_IMG/var/lib/apt/lists/"*
+
+# Unmount temporary filesystems
+for d in dev sys proc; do
+    umount "$NODE_IMG/$d"
+done
+
+# Restore the cluster DNS settings (the chroot install above borrowed the head's file)
+printf 'nameserver %s\nsearch cluster\n' "$HEAD" > "$NODE_IMG/etc/resolv.conf"
 echo "[5/6] Setup the start up filesystem"
 sed -i 's/^MODULES=.*/MODULES=netboot/' "$NODE_IMG/etc/initramfs-tools/initramfs.conf"
 grep -qx overlay "$NODE_IMG/etc/initramfs-tools/modules" || echo overlay >> "$NODE_IMG/etc/initramfs-tools/modules"
@@ -116,7 +160,6 @@ for f in "$NODE_IMG"/boot/initrd.img-*; do
     *-rpi-v8)   cp "$f" "$NODE_IMG/boot/firmware/initramfs8" ;;
   esac
 done
-
 
 
 echo "[6/6] Sanity checks"
