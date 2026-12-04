@@ -1,1 +1,0 @@
-console=tty1 root=/dev/nfs boot=nfs nfsroot=10.0.0.1:/srv/nfs/compute,vers=3,tcp ip=dhcp ro rootwait rootol
