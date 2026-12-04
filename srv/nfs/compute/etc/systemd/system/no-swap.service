@@ -1,8 +1,0 @@
-[Unit]
-Description=Keep compute nodes swap-free (HPL must never page)
-After=swap.target dev-zram0.swap
-[Service]
-Type=oneshot
-ExecStart=/sbin/swapoff -a
-[Install]
-WantedBy=multi-user.target
